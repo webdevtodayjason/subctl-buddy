@@ -1,7 +1,19 @@
 # CoreS3 BLE asymmetric-connection investigation
 
-**Status:** open. Blocks live subctl data flow on CoreS3. StickC unaffected.
-**Last attempt:** 2026-05-24 (initial CoreS3 fork session).
+**Status: RESOLVED 2026-05-24.** The fix was a one-line change to
+`firmware-cores3/platformio.ini`: `-DARDUINO_USB_CDC_ON_BOOT=0`. With USB
+CDC disabled at boot, the BLE radio no longer contends with the native USB
+controller, the device's `onConnect` fires normally, GATT writes land, and
+the dashboard receives subctl heartbeats live. Bond completed silently
+(macOS reused leftover LTK from an earlier attempt), connection is
+encrypted. The full diagnostic record below is preserved for future
+reference; everything below this paragraph describes the broken state
+that no longer exists.
+
+**Resolution credit:** Grok identified USB CDC + BLE radio contention on
+ESP32-S3 as a likely cause from the cross-pollination problem statement
+sent on 2026-05-24. Two other hypotheses (swap to NimBLE-Arduino,
+sdkconfig changes) remain valid backup paths if the issue resurfaces.
 
 ## Symptom
 
