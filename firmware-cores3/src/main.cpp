@@ -29,6 +29,13 @@ static const int TOUCH_H = 40;
 static const int BODY_Y = STATUS_H;
 static const int BODY_H = H - STATUS_H - TOUCH_H;
 
+// Off-screen canvas — all draw* helpers target this, then a single
+// pushSprite blits to the LCD. Without this, full-frame redraws of the
+// 320×240 panel show visible flicker because each fillRect + drawString
+// triggers an immediate SPI burst to the LCD. CoreS3 has 8MB PSRAM so
+// the 150KB framebuffer fits comfortably.
+static M5Canvas canvas(&M5.Display);
+
 static char btName[16] = "subctl";
 static void startBt() {
   uint8_t mac[6] = {0};
@@ -53,7 +60,7 @@ static void sendCmd(const char* json) {
 // ─── drawing ──────────────────────────────────────────────────────────────
 
 static void drawStatusBar() {
-  auto& d = M5.Display;
+  auto& d = canvas;
   d.fillRect(0, 0, W, STATUS_H, TFT_BLACK);
   d.drawFastHLine(0, STATUS_H - 1, W, 0x4208);   // subtle separator
   d.setTextSize(1);
@@ -74,7 +81,7 @@ static void drawStatusBar() {
 
 // Bottom strip — labels change based on whether a prompt is active.
 static void drawTouchBar() {
-  auto& d = M5.Display;
+  auto& d = canvas;
   bool inPrompt = tama.promptId[0] && !responseSent;
 
   d.fillRect(0, H - TOUCH_H, W, TOUCH_H, 0x1082);
@@ -104,7 +111,7 @@ static void drawTouchBar() {
 }
 
 static void drawApproval() {
-  auto& d = M5.Display;
+  auto& d = canvas;
   d.fillRect(0, BODY_Y, W, BODY_H, 0x2104);
 
   d.setTextSize(1);
@@ -142,7 +149,7 @@ static void drawApproval() {
 }
 
 static void drawDashboard() {
-  auto& d = M5.Display;
+  auto& d = canvas;
   d.fillRect(0, BODY_Y, W, BODY_H, TFT_BLACK);
 
   d.setTextDatum(top_left);
@@ -184,7 +191,7 @@ static void drawDashboard() {
 }
 
 static void drawSplash() {
-  auto& d = M5.Display;
+  auto& d = canvas;
   d.clear(TFT_BLACK);
   d.setTextDatum(middle_center);
   d.setTextSize(4);
@@ -199,7 +206,7 @@ static void drawSplash() {
 }
 
 static void drawPasskey(uint32_t pk) {
-  auto& d = M5.Display;
+  auto& d = canvas;
   d.clear(TFT_BLACK);
   d.setTextDatum(top_left);
   d.setTextSize(1);
@@ -263,16 +270,23 @@ void setup() {
   M5.Display.setBrightness(180);
   M5.Speaker.setVolume(128);
 
+  // Off-screen framebuffer for flicker-free redraws.
+  canvas.setPsram(true);
+  canvas.createSprite(W, H);
+  canvas.fillSprite(TFT_BLACK);
+
   statsLoad();
   startBt();
 
   drawSplash();
+  canvas.pushSprite(0, 0);
   delay(1500);
 
-  M5.Display.clear(TFT_BLACK);
+  canvas.fillSprite(TFT_BLACK);
   drawStatusBar();
   drawDashboard();
   drawTouchBar();
+  canvas.pushSprite(0, 0);
 
   Serial.printf("subctl-buddy CoreS3 %s — advertising as %s\n",
                 FW_VERSION, btName);
@@ -293,6 +307,7 @@ void loop() {
     if (pk != lastPk) {
       lastPk = pk;
       drawPasskey(pk);
+      canvas.pushSprite(0, 0);
       M5.Speaker.tone(1800, 60);
       Serial.printf("[ble] passkey %06lu shown on screen\n", (unsigned long)pk);
     }
@@ -301,10 +316,11 @@ void loop() {
   } else if (lastPk) {
     // Passkey cleared (auth done or disconnect) — repaint full UI.
     lastPk = 0;
-    M5.Display.clear(TFT_BLACK);
+    canvas.fillSprite(TFT_BLACK);
     drawStatusBar();
     drawDashboard();
     drawTouchBar();
+    canvas.pushSprite(0, 0);
   }
 
   // Prompt arrival edge — switch UI immediately and beep.
@@ -321,20 +337,45 @@ void loop() {
 
   handleTouch();
 
-  // 4 Hz redraw of body + status; touch bar redraws when prompt state flips.
+  // Redraw only when state actually changed, or every 1s as a heartbeat
+  // (so the "last msg Xs ago" footer stays current). Full-body repaints at
+  // 4Hz visibly flicker on the 320×240 panel; this gates them aggressively.
+  bool needsPush = false;
+
   static bool lastInPrompt = false;
   bool inPrompt = tama.promptId[0] && !responseSent;
   if (inPrompt != lastInPrompt) {
     lastInPrompt = inPrompt;
     drawTouchBar();
+    needsPush = true;
   }
 
-  if (now - lastDraw > 250) {
+  static uint16_t lastLineGen = 0xFFFF;
+  static uint8_t lastWaiting = 0xFF;
+  static uint8_t lastRunning = 0xFF;
+  static uint8_t lastTotal = 0xFF;
+  static uint32_t lastTokens = 0;
+  bool stateChanged =
+       tama.lineGen != lastLineGen
+    || tama.sessionsWaiting != lastWaiting
+    || tama.sessionsRunning != lastRunning
+    || tama.sessionsTotal != lastTotal
+    || tama.tokensToday != lastTokens;
+
+  if (stateChanged || now - lastDraw > 1000) {
     lastDraw = now;
+    lastLineGen = tama.lineGen;
+    lastWaiting = tama.sessionsWaiting;
+    lastRunning = tama.sessionsRunning;
+    lastTotal = tama.sessionsTotal;
+    lastTokens = tama.tokensToday;
     drawStatusBar();
     if (inPrompt) drawApproval();
     else          drawDashboard();
+    needsPush = true;
   }
+
+  if (needsPush) canvas.pushSprite(0, 0);
 
   delay(20);
 }
