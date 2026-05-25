@@ -18,6 +18,7 @@
 #include "ble_bridge.h"
 #include "data.h"
 #include "buddy.h"
+#include "character.h"
 
 static const char* FW_VERSION = "0.2.0-cores3";
 
@@ -59,6 +60,63 @@ static uint32_t lastDraw = 0;
 // the bubble is hidden, and the body area shows the buddy's profile.
 static bool statsOpen = false;
 
+// Pet display mode: GIF character (from LittleFS) vs ASCII species (from
+// buddy.cpp). NVS sentinel SPECIES_GIF=0xFF picks the installed GIF; any
+// value < N_SPECIES picks an ASCII species. CYCLE button rotates through
+// GIF → species 0 → ... → species N-1 → GIF (if available).
+static bool buddyMode = false;     // true = ASCII species; false = GIF
+static bool gifAvailable = false;  // a character is installed on LittleFS
+static const uint8_t SPECIES_GIF = 0xFF;
+
+// Settings menu overlays.
+static bool menuOpen  = false;
+static bool aboutOpen = false;
+
+// Brightness levels — index into BRIGHT_LEVELS, persisted to NVS.
+static const uint8_t BRIGHT_LEVELS[] = {40, 80, 120, 180, 240};
+static const uint8_t N_BRIGHT = 5;
+static uint8_t brightIdx = 3;   // default 180 — matches the initial setBrightness call
+
+static void applyBrightness() {
+  M5.Display.setBrightness(BRIGHT_LEVELS[brightIdx]);
+}
+static void brightLoad() {
+  Preferences p;
+  p.begin("buddy", true);
+  uint8_t v = p.getUChar("bright", 3);
+  p.end();
+  if (v < N_BRIGHT) brightIdx = v;
+}
+static void brightSave() {
+  Preferences p;
+  p.begin("buddy", false);
+  p.putUChar("bright", brightIdx);
+  p.end();
+}
+
+// Sound-gated beep — every tone() call in the firmware goes through here.
+static void beep(uint16_t freq, uint16_t dur) {
+  if (settings().sound) M5.Speaker.tone(freq, dur);
+}
+
+static void nextPet() {
+  uint8_t n = buddySpeciesCount();
+  if (!buddyMode) {
+    // GIF → first ASCII species
+    buddyMode = true;
+    buddySetSpeciesIdx(0);
+    speciesIdxSave(0);
+  } else if (buddySpeciesIdx() + 1 >= n && gifAvailable) {
+    // Last species → back to GIF
+    buddyMode = false;
+    speciesIdxSave(SPECIES_GIF);
+  } else {
+    buddyNextSpecies();
+  }
+  characterInvalidate();
+  if (buddyMode) buddyInvalidate();
+}
+
 static void sendCmd(const char* json) {
   size_t n = strlen(json);
   bleWrite((const uint8_t*)json, n);
@@ -90,7 +148,10 @@ static uint8_t derivePersona() {
   if (tama.promptId[0] && !responseSent)            return P_ATTENTION;
   if (!tama.connected)                              return P_IDLE;
   if (strcmp(tama.dispatchVerdict, "red") == 0)     return P_ATTENTION;
-  if (tama.activeConvs >= 3 || tama.sessionsRunning >= 1) return P_BUSY;
+  // BUSY only when a real session is running — `activeConvs` includes
+  // idle conversation files on disk (memory observer etc.), so it's
+  // misleading as a "busy" signal.
+  if (tama.sessionsRunning >= 1)                    return P_BUSY;
   if (strcmp(tama.dispatchVerdict, "yellow") == 0)  return P_DIZZY;
   return P_IDLE;
 }
@@ -140,6 +201,11 @@ static void drawTouchBar() {
     spr.drawString("CLOSE", third / 2,             H - TOUCH_H / 2);
     spr.drawString("DONE",  third + third / 2,     H - TOUCH_H / 2);
     spr.drawString("MENU",  third * 2 + third / 2, H - TOUCH_H / 2);
+  } else if (menuOpen || aboutOpen) {
+    spr.setTextColor(TFT_LIGHTGRAY);
+    spr.drawString("CLOSE", third / 2,             H - TOUCH_H / 2);
+    spr.drawString("—",     third + third / 2,     H - TOUCH_H / 2);
+    spr.drawString("—",     third * 2 + third / 2, H - TOUCH_H / 2);
   } else {
     spr.setTextColor(TFT_LIGHTGRAY);
     spr.drawString("CYCLE", third / 2,             H - TOUCH_H / 2);
@@ -191,9 +257,10 @@ static void drawBubble() {
   spr.fillRect(BUBBLE_X, BODY_Y, W - BUBBLE_X, BODY_H, TFT_BLACK);
 
   spr.drawRoundRect(BUBBLE_X, BUBBLE_Y, BUBBLE_W, BUBBLE_H, 8, TFT_LIGHTGRAY);
-  spr.fillCircle(BUBBLE_X - 6,  BUBBLE_Y + 70, 5, TFT_LIGHTGRAY);
-  spr.fillCircle(BUBBLE_X - 14, BUBBLE_Y + 80, 3, TFT_LIGHTGRAY);
-  spr.fillCircle(BUBBLE_X - 20, BUBBLE_Y + 88, 2, TFT_LIGHTGRAY);
+  // No thought-bubble tail — the 3-circle convention didn't read on a
+  // 320×240 LCD; the rounded rect on its own is enough chrome. If we want
+  // to re-anchor the bubble to the pet later, prefer a single triangle
+  // pointer over a trail of discs.
 
   const int pad = 8;
   int x = BUBBLE_X + pad;
@@ -368,6 +435,118 @@ static void drawStats() {
   spr.printf("species: %s", buddySpeciesName());
 }
 
+// ─── settings menu ───────────────────────────────────────────────────────
+
+static const int MENU_ITEM_H = 38;
+static const int MENU_TOP    = BODY_Y + 6;   // first item top edge
+
+struct MenuItem {
+  const char* label;
+  const char* (*value)();
+  void (*activate)();
+};
+
+static char _mvBuf[16];
+static const char* mvBright() {
+  snprintf(_mvBuf, sizeof(_mvBuf), "%u/%u", brightIdx + 1, N_BRIGHT);
+  return _mvBuf;
+}
+static const char* mvSound() { return settings().sound ? "on" : "off"; }
+static const char* mvDemo()  { return dataDemo()       ? "on" : "off"; }
+static const char* mvAbout() { return ">";          }
+
+static void mActBright() {
+  brightIdx = (brightIdx + 1) % N_BRIGHT;
+  applyBrightness();
+  brightSave();
+}
+static void mActSound() {
+  settings().sound = !settings().sound;
+  settingsSave();
+}
+static void mActDemo()  { dataSetDemo(!dataDemo()); }
+static void mActAbout() { aboutOpen = true; menuOpen = false; }
+
+static const MenuItem MENU_ITEMS[] = {
+  {"brightness", mvBright, mActBright},
+  {"sound",      mvSound,  mActSound},
+  {"demo mode",  mvDemo,   mActDemo},
+  {"about",      mvAbout,  mActAbout},
+};
+static const uint8_t N_MENU = sizeof(MENU_ITEMS) / sizeof(MENU_ITEMS[0]);
+
+static void drawMenu() {
+  spr.fillRect(0, BODY_Y, W, BODY_H, TFT_BLACK);
+
+  for (uint8_t i = 0; i < N_MENU; i++) {
+    int y = MENU_TOP + i * MENU_ITEM_H;
+    int rh = MENU_ITEM_H - 6;
+    spr.fillRoundRect(8, y, W - 16, rh, 6, 0x1082);
+    spr.drawRoundRect(8, y, W - 16, rh, 6, 0x4208);
+
+    spr.setTextSize(2);
+    spr.setTextColor(TFT_WHITE, 0x1082);
+    spr.setTextDatum(middle_left);
+    spr.drawString(MENU_ITEMS[i].label, 22, y + rh / 2);
+
+    spr.setTextSize(1);
+    spr.setTextColor(0xFFE0, 0x1082);   // soft yellow values
+    spr.setTextDatum(middle_right);
+    spr.drawString(MENU_ITEMS[i].value(), W - 22, y + rh / 2);
+  }
+  spr.setTextDatum(top_left);
+}
+
+static void drawAbout() {
+  spr.fillRect(0, BODY_Y, W, BODY_H, TFT_BLACK);
+
+  spr.setTextSize(2);
+  spr.setTextColor(TFT_WHITE, TFT_BLACK);
+  spr.setTextDatum(top_left);
+  spr.setCursor(12, BODY_Y + 8);
+  spr.print("about");
+
+  int y = BODY_Y + 38;
+  const int xL = 12, xV = 110;
+  spr.setTextSize(1);
+
+  auto row = [&](const char* label, const char* value) {
+    spr.setTextColor(TFT_LIGHTGRAY, TFT_BLACK);
+    spr.setCursor(xL, y); spr.print(label);
+    spr.setTextColor(TFT_WHITE, TFT_BLACK);
+    spr.setCursor(xV, y); spr.print(value);
+    y += 14;
+  };
+
+  row("firmware", FW_VERSION);
+  row("bt name",  btName);
+
+  uint8_t mac[6] = {0};
+  esp_read_mac(mac, ESP_MAC_BT);
+  char macStr[20];
+  snprintf(macStr, sizeof(macStr), "%02X:%02X:%02X:%02X:%02X:%02X",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  row("bt mac",   macStr);
+
+  char buf[32];
+  uint32_t up = millis() / 1000;
+  snprintf(buf, sizeof(buf), "%luh %02lum",
+           (unsigned long)(up / 3600), (unsigned long)((up / 60) % 60));
+  row("uptime",   buf);
+
+  snprintf(buf, sizeof(buf), "%uKB free", ESP.getFreeHeap() / 1024);
+  row("heap",     buf);
+
+  row("owner",    ownerName()[0] ? ownerName() : "(unset)");
+
+  // Credit footer
+  spr.setTextColor(TFT_DARKGRAY, TFT_BLACK);
+  spr.setCursor(xL, BODY_Y + BODY_H - 22);
+  spr.print("subctl-buddy");
+  spr.setCursor(xL, BODY_Y + BODY_H - 10);
+  spr.print("by Jason Brashear");
+}
+
 static void drawSplash() {
   spr.clear(TFT_BLACK);
   spr.setTextDatum(middle_center);
@@ -419,14 +598,47 @@ static void handleTouch() {
 
   bool inPrompt = tama.promptId[0] && !responseSent;
 
+  // About sub-page: any touch in the touch bar returns to dashboard.
+  if (aboutOpen) {
+    if (t.y >= H - 60) {
+      aboutOpen = false;
+      buddyInvalidate();
+      characterInvalidate();
+      lastDraw = 0;
+      beep(1500, 40);
+    }
+    return;
+  }
+
+  // Menu overlay: body taps activate items; any touch-bar tap closes.
+  if (menuOpen) {
+    if (t.y >= MENU_TOP && t.y < MENU_TOP + (int)N_MENU * MENU_ITEM_H && t.y < H - 60) {
+      uint8_t idx = (t.y - MENU_TOP) / MENU_ITEM_H;
+      if (idx < N_MENU) {
+        MENU_ITEMS[idx].activate();
+        beep(1800, 40);
+        lastDraw = 0;   // force immediate repaint so new value shows
+      }
+      return;
+    }
+    if (t.y >= H - 60) {
+      menuOpen = false;
+      buddyInvalidate();
+      characterInvalidate();
+      lastDraw = 0;
+      beep(1500, 40);
+    }
+    return;
+  }
+
   // Tap the pet itself → LOVE. Only when nothing else is taking over the
-  // body area (prompt or stats).
+  // body area.
   if (!inPrompt && !statsOpen
       && t.y >= BODY_Y && t.y < H - 60
       && t.x < BUBBLE_X) {
     activeState = P_HEART;
     oneShotUntil = millis() + 2500;
-    M5.Speaker.tone(1800, 60);
+    beep(1800, 60);
     return;
   }
 
@@ -444,17 +656,18 @@ static void handleTouch() {
         tama.promptId);
       sendCmd(cmd);
       responseSent = true;
-      M5.Speaker.tone(2400, 60);
+      beep(2400, 60);
     } else if (statsOpen) {
-      // CLOSE stats
+      // CLOSE stats — both invalidators because either pet mode could be
+      // active and the stats overlay painted over the pet column.
       statsOpen = false;
       buddyInvalidate();
-      M5.Speaker.tone(1800, 40);
+      characterInvalidate();
+      beep(1800, 40);
     } else {
-      // CYCLE species
-      buddyNextSpecies();
-      buddyInvalidate();
-      M5.Speaker.tone(1800, 40);
+      // CYCLE — rotates through GIF (if installed) and the 18 ASCII species.
+      nextPet();
+      beep(1800, 40);
     }
   } else if (zone == 1) {
     if (inPrompt) {
@@ -464,16 +677,21 @@ static void handleTouch() {
         tama.promptId);
       sendCmd(cmd);
       responseSent = true;
-      M5.Speaker.tone(600, 60);
+      beep(600, 60);
     } else {
       // PET — toggle stats page
       statsOpen = !statsOpen;
-      if (!statsOpen) buddyInvalidate();
-      M5.Speaker.tone(1500, 60);
+      if (!statsOpen) {
+        buddyInvalidate();
+        characterInvalidate();
+      }
+      beep(1500, 60);
     }
   } else {
-    // MENU — placeholder; future home for settings.
-    M5.Speaker.tone(1200, 40);
+    // MENU — open settings overlay.
+    menuOpen = true;
+    lastDraw = 0;
+    beep(1200, 40);
   }
 }
 
@@ -495,7 +713,22 @@ void setup() {
   strncpy(tama.dispatchVerdict, "green", sizeof(tama.dispatchVerdict) - 1);
 
   statsLoad();
+  settingsLoad();
+  brightLoad();
+  applyBrightness();   // override the 180 set above with the persisted level
+
   buddyInit();
+  // Scale 2 — the pet's "home screen" size. Without this it defaults to
+  // peek mode (scale 1) which is sized for the StickC's 135px portrait,
+  // not the CoreS3's 320px landscape.
+  buddySetPeek(false);
+
+  // Look for an installed GIF character on LittleFS (scans /characters/).
+  // If found, default to GIF mode; otherwise stay in ASCII species mode.
+  characterInit(nullptr);
+  gifAvailable = characterLoaded();
+  buddyMode = !(gifAvailable && speciesIdxLoad() == SPECIES_GIF);
+
   startBt();
 
   drawSplash();
@@ -524,7 +757,7 @@ void loop() {
       lastPk = pk;
       drawPasskey(pk);
       spr.pushSprite(0, 0);
-      M5.Speaker.tone(1800, 60);
+      beep(1800, 60);
     }
     delay(50);
     return;
@@ -546,7 +779,9 @@ void loop() {
     if (tama.promptId[0]) {
       promptArrivedMs = now;
       statsOpen = false;
-      M5.Speaker.tone(1200, 80);
+      menuOpen = false;
+      aboutOpen = false;
+      beep(1200, 80);
     }
   }
 
@@ -563,8 +798,13 @@ void loop() {
   //   2. Bubble / approval / stats + status bar redraw on state change or
   //      every 1s heartbeat.
   //   3. Single pushSprite blits the full frame.
-  if (!inPrompt && !statsOpen) {
-    buddyTick(activeState);
+  if (!inPrompt && !statsOpen && !menuOpen && !aboutOpen) {
+    if (buddyMode) {
+      buddyTick(activeState);
+    } else if (characterLoaded()) {
+      characterSetState(activeState);
+      characterTick();
+    }
   }
 
   static uint8_t lastVerdictHash = 0xFF;
@@ -573,6 +813,8 @@ void loop() {
   static uint32_t lastCost = 0xFFFFFFFF;
   static bool lastInPrompt = false;
   static bool lastStatsOpen = false;
+  static bool lastMenuOpen = false;
+  static bool lastAboutOpen = false;
   uint8_t verdictHash = tama.dispatchVerdict[0]
                      ^ (tama.dispatchReady << 4)
                      ^ (tama.dispatchTotal << 1);
@@ -582,7 +824,9 @@ void loop() {
     || tama.activeConvs != lastActiveConvs
     || tama.costSavedMonth != lastCost
     || inPrompt != lastInPrompt
-    || statsOpen != lastStatsOpen;
+    || statsOpen != lastStatsOpen
+    || menuOpen != lastMenuOpen
+    || aboutOpen != lastAboutOpen;
 
   if (dataChanged || now - lastDraw > 1000) {
     lastDraw = now;
@@ -592,9 +836,15 @@ void loop() {
     lastCost = tama.costSavedMonth;
     lastInPrompt = inPrompt;
     lastStatsOpen = statsOpen;
+    lastMenuOpen = menuOpen;
+    lastAboutOpen = aboutOpen;
     drawStatusBar();
     if (inPrompt) {
       drawApproval();
+    } else if (aboutOpen) {
+      drawAbout();
+    } else if (menuOpen) {
+      drawMenu();
     } else if (statsOpen) {
       drawStats();
     } else {
