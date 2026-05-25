@@ -2,18 +2,19 @@
 //
 // Reads:
 //   - `subctl status --json`           cheap, every 1s
-//   - GET /api/state                    big, every 5s
-//   - GET /api/notifications/inbox      ask backlog, every 2s
+//   - GET /api/state                    big, every 5s — verified against v3.2.0
 //
-// Reply:
-//   - `subctl notify reply --id X --answer yes|no`   TODO: verify verb name
+// Reply (not yet functional — blocked on subctl-side surface, see
+// docs/handoff-subctl-surface.md):
+//   - `subctl notify reply --id X --answer yes|no`
 //
-// The dashboard SSE feed at /api/events would replace the polls in Phase 2;
-// for Phase 1 we stay polling so we can ship without an SSE client.
+// /api/notifications/inbox returned 404 in v3.2.0 (referenced in earlier
+// integration doc but never landed). Pending-asks surface deferred until
+// the subctl-side change ships; the bridge stops polling it.
 
 const DASHBOARD = "http://127.0.0.1:8787";
 
-// Stable wire shape per integration doc — master.* keys preserved from v2.x.
+// `subctl status --json` — stable across v2.x → v3.x.
 export interface SubctlStatus {
   ok: boolean;
   cli_version: string;
@@ -35,18 +36,50 @@ export interface SubctlStatus {
   dashboard?: { version: string };
 }
 
-// /api/state — shape inferred; refine on first real call.
-export interface DashboardState {
-  accounts?: Array<{
-    name: string;
-    running?: number;
-    rate_tier?: "ok" | "warn" | "throttled" | "blocked";
-    [k: string]: unknown;
-  }>;
-  teams?: Array<{ name: string; running: number; [k: string]: unknown }>;
+// /api/state — shape verified against subctl v3.2.0. Optional everywhere
+// because the dashboard server's response can lag the master daemon on
+// boot (accounts populated before cost rollup is ready, etc).
+export interface DashboardAccount {
+  alias: string;
+  provider?: string;
+  email?: string;
+  auth_status?: "ready" | "auth_error" | "expired" | string;
+  active_sessions?: number;
+  rl_hits_today?: number;
+  last_activity_seconds_ago?: number | null;
+  color_class?: "grey" | "green" | "yellow" | "red" | string;
+  dispatch?: { verdict?: "green" | "yellow" | "red"; reasons?: string[] };
   [k: string]: unknown;
 }
 
+export interface ActiveConv {
+  sid: string;
+  account?: string;
+  project?: string;
+  cwd?: string;
+  age_seconds?: number;
+  last_activity_seconds_ago?: number;
+  size_kb?: number;
+  [k: string]: unknown;
+}
+
+export interface DashboardState {
+  version?: string;
+  accounts?: DashboardAccount[];
+  active_conversations?: ActiveConv[];
+  dispatch?: { verdict?: "green" | "yellow" | "red"; reasons?: string[] };
+  rate_limits?: { today_total?: number; recent_429_count?: number };
+  cost?: { totals?: { savings_month_usd?: number; api_cost_month_usd?: number; subscription_total_usd?: number } };
+  totals?: {
+    ready_accounts?: number;
+    tmux_sessions?: number;
+    rl_today?: number;
+    active_conversations_no_tmux?: number;
+  };
+  [k: string]: unknown;
+}
+
+// Pending-ask shape — kept for the future, currently always empty.
 export interface InboxItem {
   id: string;
   kind: "ask-yesno" | "ask-choice" | "ask-text";

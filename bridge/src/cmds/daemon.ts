@@ -2,19 +2,22 @@
 //
 // 1. discover + connect to first BLE peripheral advertising NUS with a name
 //    starting with "subctl-" (legacy: "Claude-")
-// 2. poll subctl status (1s), dashboard state (5s), inbox (2s)
+// 2. poll subctl status (1s), dashboard state (5s)
 // 3. on any change, push a heartbeat over BLE
 // 4. on incoming {cmd:"permission",id,decision}, submit reply to subctl
 
 import { discoverFirstBuddy, type BuddyLink } from "../ble.ts";
-import { getStatus, getState, getInbox, replyAsk } from "../subctl.ts";
+import { getStatus, getState, replyAsk } from "../subctl.ts";
 import { buildHeartbeat, type Heartbeat } from "../protocol.ts";
 import { upsertDevice } from "../config.ts";
 
 const TICK_STATUS = 1000;
 const TICK_STATE  = 5000;
-const TICK_INBOX  = 2000;
 const KEEPALIVE   = 10_000;
+// Pending-asks poll disabled — /api/notifications/inbox returned 404 in
+// v3.2.0 (referenced in an earlier integration doc but never landed). Will
+// be re-enabled once the subctl-side surface ships (see
+// docs/handoff-subctl-surface.md).
 
 let lastHbJson = "";
 let lastSentAt = 0;
@@ -114,22 +117,15 @@ export async function runDaemon(args: string[] = []): Promise<void> {
     await pushIfChanged(link, buildHeartbeat(cachedStatus, cachedState, cachedInbox));
   }, TICK_STATE);
 
-  const tickInbox = setInterval(async () => {
-    cachedInbox = await getInbox();
-    await pushIfChanged(link, buildHeartbeat(cachedStatus, cachedState, cachedInbox));
-  }, TICK_INBOX);
-
   // First-pass populate so we send something within ~1s of connect.
   cachedStatus = await getStatus();
   cachedState  = await getState();
-  cachedInbox  = await getInbox();
   await pushIfChanged(link, buildHeartbeat(cachedStatus, cachedState, cachedInbox));
 
   const shutdown = async () => {
     console.log("\n[bridge] shutting down");
     clearInterval(tickStatus);
     clearInterval(tickState);
-    clearInterval(tickInbox);
     await link.disconnect();
     process.exit(0);
   };

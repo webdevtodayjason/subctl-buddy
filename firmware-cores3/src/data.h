@@ -5,7 +5,16 @@
 // xfer.h omitted on CoreS3 for v1 — status/file-push commands deferred.
 #include "stats.h"
 
+// Per-account chip data — mirrors the bridge's heartbeat.subctl.accounts[].
+struct AccountChip {
+  char    alias[20];     // "claude-jason"
+  char    color[8];      // "grey" | "green" | "yellow" | "red"
+  uint8_t hits;          // rl_hits_today
+  uint8_t sessions;      // active_sessions
+};
+
 struct TamaState {
+  // Legacy fields — populated from top-level heartbeat keys, used by glance UI
   uint8_t  sessionsTotal;
   uint8_t  sessionsRunning;
   uint8_t  sessionsWaiting;
@@ -20,6 +29,20 @@ struct TamaState {
   char     promptId[40];     // pending permission request ID; empty = no prompt
   char     promptTool[20];
   char     promptHint[44];
+
+  // Rich subctl.* extension — what makes the CoreS3 dashboard sing.
+  char     dispatchVerdict[8];   // "green" | "yellow" | "red"
+  uint8_t  dispatchReady;        // count of accounts in "ready"
+  uint8_t  dispatchTotal;        // total accounts
+  uint8_t  activeConvs;          // # of live conversations
+  char     topProject[20];       // freshest conv's project name
+  uint16_t topAgeS;              // seconds since freshest conv's last activity
+  uint32_t costSavedMonth;       // USD saved vs API pricing this month
+  uint16_t rlTodayTotal;         // rate-limit hits today across all accounts
+  char     activeProfile[16];    // "chat" | "auto" | etc
+  bool     promptInFlight;
+  AccountChip accounts[8];       // up to 8 accounts; v3.2.0 has 5
+  uint8_t  nAccounts;
 };
 
 // ---------------------------------------------------------------------------
@@ -118,6 +141,53 @@ static void _applyJson(const char* line, TamaState* out) {
   } else {
     out->promptId[0] = 0; out->promptTool[0] = 0; out->promptHint[0] = 0;
   }
+
+  // Rich subctl.* extension — bridge populates this for the CoreS3 dashboard.
+  JsonObject sx = doc["subctl"];
+  if (!sx.isNull()) {
+    JsonObject disp = sx["dispatch"];
+    if (!disp.isNull()) {
+      const char* v = disp["verdict"];
+      strncpy(out->dispatchVerdict, v ? v : "green", sizeof(out->dispatchVerdict)-1);
+      out->dispatchVerdict[sizeof(out->dispatchVerdict)-1] = 0;
+      out->dispatchReady = disp["ready"] | 0;
+      out->dispatchTotal = disp["total"] | 0;
+    }
+    JsonObject cv = sx["convs"];
+    if (!cv.isNull()) {
+      out->activeConvs = cv["count"] | 0;
+      const char* tp = cv["top_project"];
+      strncpy(out->topProject, tp ? tp : "", sizeof(out->topProject)-1);
+      out->topProject[sizeof(out->topProject)-1] = 0;
+      out->topAgeS = cv["top_age_s"] | 0;
+    }
+    out->costSavedMonth = sx["cost_saved_month_usd"] | out->costSavedMonth;
+    out->rlTodayTotal   = sx["rl_today_total"] | 0;
+    out->promptInFlight = sx["prompt_in_flight"] | false;
+    const char* ap = sx["active_profile"];
+    if (ap) {
+      strncpy(out->activeProfile, ap, sizeof(out->activeProfile)-1);
+      out->activeProfile[sizeof(out->activeProfile)-1] = 0;
+    }
+    JsonArray accts = sx["accounts"];
+    if (!accts.isNull()) {
+      uint8_t n = 0;
+      for (JsonObject a : accts) {
+        if (n >= 8) break;
+        const char* al = a["alias"];
+        const char* co = a["color"];
+        strncpy(out->accounts[n].alias, al ? al : "", sizeof(out->accounts[n].alias)-1);
+        out->accounts[n].alias[sizeof(out->accounts[n].alias)-1] = 0;
+        strncpy(out->accounts[n].color, co ? co : "grey", sizeof(out->accounts[n].color)-1);
+        out->accounts[n].color[sizeof(out->accounts[n].color)-1] = 0;
+        out->accounts[n].hits     = a["hits"]     | 0;
+        out->accounts[n].sessions = a["sessions"] | 0;
+        n++;
+      }
+      out->nAccounts = n;
+    }
+  }
+
   out->lastUpdated = millis();
   _lastLiveMs = millis();
 }

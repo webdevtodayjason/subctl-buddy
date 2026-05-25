@@ -1,12 +1,15 @@
 // Maps subctl state to the claude-desktop-buddy wire protocol so the existing
 // firmware (M5StickC Plus and any future ports) can speak to subctl without
-// firmware changes.
+// firmware changes. CoreS3 firmware reads the `subctl.*` extension for the
+// rich dashboard; StickC firmware reads only the legacy top-level fields and
+// ignores the extension.
 //
 // Reference: ../../claude-desktop-buddy/REFERENCE.md
 
 import type { SubctlStatus, DashboardState, InboxItem } from "./subctl.ts";
 
 export interface Heartbeat {
+  // Legacy top-level fields — StickC firmware reads these.
   total: number;
   running: number;
   waiting: number;
@@ -15,24 +18,40 @@ export interface Heartbeat {
   tokens: number;
   tokens_today: number;
   prompt?: { id: string; tool: string; hint: string };
-  // Extension fields — newer firmware reads, older firmware ignores.
+
+  // Rich extension — CoreS3 firmware reads, StickC ignores.
   subctl?: {
-    accounts: Array<{ name: string; running: number; rate_tier: string }>;
-    rate_tier_worst: "ok" | "warn" | "throttled" | "blocked";
-    prompt_in_flight: boolean;
+    dispatch: { verdict: "green" | "yellow" | "red"; ready: number; total: number };
+    accounts: Array<{
+      alias: string;     // short label for chips (e.g. "claude-jason")
+      provider: string;  // "claude" | "openai-codex" | ...
+      status: string;    // "ready" | "auth_error" | "expired" | ...
+      color: string;     // "grey" | "green" | "yellow" | "red"
+      hits: number;      // rl_hits_today
+      sessions: number;  // active_sessions
+    }>;
+    convs: { count: number; top_project: string; top_age_s: number };
+    cost_saved_month_usd: number;
+    rl_today_total: number;
     active_profile: string;
+    prompt_in_flight: boolean;
   };
 }
 
-const RATE_RANK: Record<string, number> = { ok: 0, warn: 1, throttled: 2, blocked: 3 };
-
-function worstRateTier(accts: DashboardState["accounts"]): "ok" | "warn" | "throttled" | "blocked" {
-  let worst: "ok" | "warn" | "throttled" | "blocked" = "ok";
-  for (const a of accts ?? []) {
-    const t = (a.rate_tier ?? "ok") as keyof typeof RATE_RANK;
-    if (RATE_RANK[t] > RATE_RANK[worst]) worst = t;
-  }
-  return worst;
+function topConv(state: DashboardState | null): { count: number; top_project: string; top_age_s: number } {
+  const list = state?.active_conversations ?? [];
+  // Prefer the freshest by last_activity_seconds_ago; fall back to age.
+  const sorted = [...list].sort((a, b) => {
+    const la = a.last_activity_seconds_ago ?? a.age_seconds ?? Number.MAX_SAFE_INTEGER;
+    const lb = b.last_activity_seconds_ago ?? b.age_seconds ?? Number.MAX_SAFE_INTEGER;
+    return la - lb;
+  });
+  const top = sorted[0];
+  return {
+    count: state?.totals?.active_conversations_no_tmux ?? list.length,
+    top_project: (top?.project ?? "").slice(0, 16),
+    top_age_s: top?.last_activity_seconds_ago ?? top?.age_seconds ?? 0,
+  };
 }
 
 export function buildHeartbeat(
@@ -43,26 +62,34 @@ export function buildHeartbeat(
   const open = inbox.filter((i) => !i.answered);
   const head = open[0];
 
-  // Account roll-up — fall back to status.master.subscribers if dashboard
-  // accounts aren't populated yet.
-  const accounts = (state?.accounts ?? []).map((a) => ({
-    name: a.name,
-    running: a.running ?? 0,
-    rate_tier: a.rate_tier ?? "ok",
+  const accountsRaw = state?.accounts ?? [];
+  const accounts = accountsRaw.map((a) => ({
+    alias: a.alias ?? "",
+    provider: a.provider ?? "",
+    status: a.auth_status ?? "unknown",
+    color: a.color_class ?? "grey",
+    hits: a.rl_hits_today ?? 0,
+    sessions: a.active_sessions ?? 0,
   }));
-  const runningTotal = accounts.reduce((s, a) => s + a.running, 0);
+  const verdict = (state?.dispatch?.verdict ?? "green") as "green" | "yellow" | "red";
+  const readyCount = accountsRaw.filter((a) => a.auth_status === "ready").length;
+
+  const runningTotal = accounts.reduce((s, a) => s + a.sessions, 0);
+  const convs = topConv(state);
   const total = status?.master.subscribers ?? accounts.length;
   const running = runningTotal || (status?.master.prompt_in_flight ? 1 : 0);
   const waiting = open.length;
 
-  // One-line summary — tries to be useful at a glance.
+  // One-line glance summary — appears in StickC HUD and as fallback msg.
   let msg = "subctl idle";
   if (head) {
     msg = `ask: ${head.question}`.slice(0, 23);
-  } else if (status?.master.active_profile) {
-    msg = `${status.master.active_profile}${running > 0 ? ` · ${running} run` : ""}`;
   } else if (!status) {
     msg = "subctl unreachable";
+  } else if (convs.count > 0) {
+    msg = `${convs.count} convs · ${verdict}`.slice(0, 23);
+  } else if (status?.master.active_profile) {
+    msg = `${status.master.active_profile} · ${verdict}`.slice(0, 23);
   }
 
   const hb: Heartbeat = {
@@ -70,14 +97,17 @@ export function buildHeartbeat(
     running,
     waiting,
     msg,
-    entries: [], // TODO: derive from /api/events SSE in Phase 2
+    entries: [],
     tokens: status?.master.transcript_msgs ?? 0,
     tokens_today: status?.master.transcript_msgs ?? 0,
     subctl: {
+      dispatch: { verdict, ready: readyCount, total: accounts.length },
       accounts,
-      rate_tier_worst: worstRateTier(state?.accounts),
-      prompt_in_flight: status?.master.prompt_in_flight ?? false,
+      convs,
+      cost_saved_month_usd: Math.round(state?.cost?.totals?.savings_month_usd ?? 0),
+      rl_today_total: state?.rate_limits?.today_total ?? 0,
       active_profile: status?.master.active_profile ?? "",
+      prompt_in_flight: status?.master.prompt_in_flight ?? false,
     },
   };
 
@@ -85,7 +115,6 @@ export function buildHeartbeat(
     hb.prompt = {
       id: head.id,
       tool: head.kind,
-      // Hint field on firmware caps ~44 chars; pre-truncate for legibility.
       hint: head.question.slice(0, 44),
     };
   }
