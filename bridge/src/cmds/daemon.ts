@@ -84,10 +84,13 @@ export async function runDaemon(args: string[] = []): Promise<void> {
 
   console.log("[bridge] subctl-buddy starting");
   console.log(targetName
-    ? `[bridge] targeting ${targetName}…`
-    : "[bridge] scanning for subctl-* BLE peripherals…");
+    ? `[bridge] scanning continuously for ${targetName}…`
+    : "[bridge] scanning continuously for subctl-* BLE peripherals…");
 
-  const link = await discoverFirstBuddy(30_000, targetName);
+  // timeoutMs=0 → scan forever. When the device is powered off, the daemon
+  // sits in the scan call until the device re-advertises; reconnect is
+  // typically <1s after power-on (one BLE advertising interval).
+  const link = await discoverFirstBuddy(0, targetName);
   console.log(`[bridge] connected: ${link.name}`);
   console.log(`[trace] step 1: upsertDevice`);
   await upsertDevice(link.name, link.id);

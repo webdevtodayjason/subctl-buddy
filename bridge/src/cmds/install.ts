@@ -98,17 +98,26 @@ export async function runInstall(args: string[]): Promise<void> {
 
   console.log(`✓ launchd loaded ${LABEL}`);
   console.log("");
-  console.log("the bridge now starts at login and restarts on crashes/disconnects.");
+  console.log("the bridge now starts at login and restarts on crash/disconnect.");
   console.log(`logs:  ~/Library/Logs/subctl-buddy/{out,err}.log`);
   console.log(`stop:  subctl-buddy uninstall`);
   console.log(`tail:  tail -f ~/Library/Logs/subctl-buddy/out.log`);
   console.log("");
-  console.log("⚠  macOS first-run note:");
-  console.log("   launchd-spawned processes don't inherit Bluetooth permission");
-  console.log("   from Terminal. If the dashboard doesn't come up within ~30s,");
-  console.log("   look for a Bluetooth permission prompt — or grant it manually:");
-  console.log("     System Settings → Privacy & Security → Bluetooth → bun");
-  console.log("   Then:  launchctl kickstart -k gui/$(id -u)/" + LABEL);
+  console.log("⚠  one-time macOS step:");
+  console.log("   launchd-spawned processes need their own Bluetooth grant");
+  console.log("   (separate from the one Terminal already has). Opening System");
+  console.log("   Settings → Privacy & Security → Bluetooth now — toggle `bun`");
+  console.log("   ON, then everything works on every boot from here forward.");
+
+  // Open the BT pane directly so the user doesn't hunt for it.
+  Bun.spawn(["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth"], {
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+
+  console.log("");
+  console.log("after granting:  launchctl kickstart -k gui/$(id -u)/" + LABEL);
+  console.log("(or just unplug + replug the buddy; launchd auto-restarts and reconnects)");
 }
 
 async function launchctl(args: string[], swallow = false): Promise<number> {

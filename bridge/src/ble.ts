@@ -164,6 +164,11 @@ export async function attachById(id: string, timeoutMs = 15_000): Promise<BuddyL
 // Discover the first matching peripheral. If `targetName` is given, only
 // devices whose advertised localName matches exactly are accepted; otherwise
 // any subctl-*/Claude-* device is fair game.
+//
+// `timeoutMs = 0` → scan forever. The daemon uses this so that when the
+// device is powered off, the daemon keeps scanning instead of giving up;
+// when the device comes back, we discover + connect within ~one BLE
+// advertising interval (≤1s).
 export async function discoverFirstBuddy(
   timeoutMs = 30_000,
   targetName?: string,
@@ -171,14 +176,16 @@ export async function discoverFirstBuddy(
   await waitFor(noble, "poweredOn");
 
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      noble.stopScanning();
-      reject(new Error(
-        targetName
-          ? `device ${targetName} not seen in ${timeoutMs}ms`
-          : `no buddy found in ${timeoutMs}ms`,
-      ));
-    }, timeoutMs);
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+          noble.stopScanning();
+          reject(new Error(
+            targetName
+              ? `device ${targetName} not seen in ${timeoutMs}ms`
+              : `no buddy found in ${timeoutMs}ms`,
+          ));
+        }, timeoutMs)
+      : null;
 
     noble.on("discover", async (peripheral) => {
       const name = peripheral.advertisement.localName ?? "";
@@ -189,7 +196,7 @@ export async function discoverFirstBuddy(
       }
       console.log(`[ble] found ${name} (${peripheral.id})`);
       noble.stopScanning();
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       try {
         const link = await attach(peripheral);
         if (link) resolve(link);
