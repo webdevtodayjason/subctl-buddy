@@ -6,12 +6,18 @@ import { runList } from "./cmds/list.ts";
 import { runPair } from "./cmds/pair.ts";
 import { runForget } from "./cmds/forget.ts";
 import { runFlash } from "./cmds/flash.ts";
+import { runInstall } from "./cmds/install.ts";
+import { runUninstall } from "./cmds/uninstall.ts";
 
 const USAGE = `subctl-buddy — hardware companion for subctl
 
 Usage:
   subctl-buddy daemon [--device N]   Run the bridge (poll subctl → BLE).
                                      Optional --device to target by name.
+  subctl-buddy install [--device N]  Register a launchd agent so the
+                                     bridge starts at login + restarts
+                                     on crash/disconnect.
+  subctl-buddy uninstall             Unload the launchd agent + remove plist.
   subctl-buddy pair                  Scan, pick a device, bond, save
   subctl-buddy list                  Show known + live devices
   subctl-buddy forget <name|id>      Remove device from config
@@ -19,18 +25,20 @@ Usage:
   subctl-buddy --help                This help
 
 Config: ~/.config/subctl-buddy/config.json
-Firmware: ../firmware/ (PlatformIO project)
-Docs:    https://subctl.com/buddy
+Logs (when installed): ~/Library/Logs/subctl-buddy/
+Firmware: ../firmware/ and ../firmware-cores3/ (PlatformIO projects)
 `;
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
   switch (cmd) {
-    case "daemon":   return await runDaemon(rest);
-    case "list":     return await runList();
-    case "pair":     return await runPair();
-    case "forget":   return await runForget(rest);
-    case "flash":    return await runFlash(rest);
+    case "daemon":    return await runDaemon(rest);
+    case "install":   return await runInstall(rest);
+    case "uninstall": return await runUninstall();
+    case "list":      return await runList();
+    case "pair":      return await runPair();
+    case "forget":    return await runForget(rest);
+    case "flash":     return await runFlash(rest);
     case undefined:
     case "--help":
     case "-h":

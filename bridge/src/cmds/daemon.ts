@@ -94,6 +94,15 @@ export async function runDaemon(args: string[] = []): Promise<void> {
   console.log(`[trace] step 2: onLine handler attached`);
   link.onLine(handleIncoming);
 
+  // BLE link dropped — peripheral unplugged, out of range, etc. Exit so
+  // the supervisor (launchd via `subctl-buddy install`) restarts us; the
+  // alternative is in-process reconnect which previously piled up event
+  // listeners on every failed write and degraded silently.
+  link.onDisconnect(() => {
+    console.error(`[bridge] BLE link to ${link.name} dropped — exiting (supervisor restarts)`);
+    process.exit(1);
+  });
+
   console.log(`[trace] step 3: sendTime`);
   try { await sendTime(link); console.log(`[trace] step 3 ok`); }
   catch (e) { console.error(`[trace] step 3 FAILED:`, e); throw e; }

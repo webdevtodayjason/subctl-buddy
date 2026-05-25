@@ -21,6 +21,11 @@ export interface BuddyLink {
   id: string;
   write(obj: unknown): Promise<void>;
   onLine(cb: (obj: unknown) => void): void;
+  // Fires when the BLE link drops (device powered off, unpaired, walked
+  // out of range). The supervisor (launchd) is expected to restart the
+  // daemon; in-process reconnect would otherwise pile up event listeners
+  // on every failed write attempt.
+  onDisconnect(cb: () => void): void;
   disconnect(): Promise<void>;
 }
 
@@ -50,6 +55,11 @@ async function attach(peripheral: Periph): Promise<BuddyLink | null> {
   const name = peripheral.advertisement.localName || peripheral.id;
   let lineBuf = "";
   const lineCbs: Array<(obj: unknown) => void> = [];
+  const disconnectCbs: Array<() => void> = [];
+
+  peripheral.on("disconnect", () => {
+    for (const cb of disconnectCbs) cb();
+  });
 
   tx.on("data", (data: Buffer) => {
     lineBuf += data.toString("utf8");
@@ -81,6 +91,9 @@ async function attach(peripheral: Periph): Promise<BuddyLink | null> {
     },
     onLine(cb) {
       lineCbs.push(cb);
+    },
+    onDisconnect(cb) {
+      disconnectCbs.push(cb);
     },
     async disconnect() {
       try {
