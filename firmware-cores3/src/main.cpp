@@ -787,6 +787,15 @@ void loop() {
 
   handleTouch();
 
+  // Level-up celebration — triggered from stats.h when cumulative tokens
+  // crosses a TOKENS_PER_LEVEL boundary. Overrides whatever derive() says
+  // for ~4s, then base state takes over again.
+  if (statsPollLevelUp()) {
+    activeState = P_CELEBRATE;
+    oneShotUntil = now + 4000;
+    beep(2200, 80);
+  }
+
   baseState = derivePersona();
   if ((int32_t)(now - oneShotUntil) >= 0) activeState = baseState;
 

@@ -38,6 +38,19 @@ export interface Heartbeat {
   };
 }
 
+// Sum of output tokens across all accounts this month. This is what feeds
+// the buddy's level-up loop — the prior wire used `master.transcript_msgs`
+// which was a message *count*, not actual usage, so level-up math never
+// progressed under realistic use.
+function totalOutputTokens(state: DashboardState | null): number {
+  const months = (state?.cost?.this_month ?? []) as Array<{
+    total_tokens?: { output?: number };
+  }>;
+  let total = 0;
+  for (const a of months) total += a.total_tokens?.output ?? 0;
+  return total;
+}
+
 function topConv(state: DashboardState | null): { count: number; top_project: string; top_age_s: number } {
   const list = state?.active_conversations ?? [];
   // Prefer the freshest by last_activity_seconds_ago; fall back to age.
@@ -98,8 +111,11 @@ export function buildHeartbeat(
     waiting,
     msg,
     entries: [],
-    tokens: status?.master.transcript_msgs ?? 0,
-    tokens_today: status?.master.transcript_msgs ?? 0,
+    // Actual output tokens feed the buddy's level-up loop. The bridge
+    // sends a cumulative number; the firmware tracks deltas + first-sight
+    // latching (see stats.h `statsOnBridgeTokens`).
+    tokens: totalOutputTokens(state),
+    tokens_today: totalOutputTokens(state),
     subctl: {
       dispatch: { verdict, ready: readyCount, total: accounts.length },
       accounts,

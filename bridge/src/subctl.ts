@@ -69,7 +69,14 @@ export interface DashboardState {
   active_conversations?: ActiveConv[];
   dispatch?: { verdict?: "green" | "yellow" | "red"; reasons?: string[] };
   rate_limits?: { today_total?: number; recent_429_count?: number };
-  cost?: { totals?: { savings_month_usd?: number; api_cost_month_usd?: number; subscription_total_usd?: number } };
+  cost?: {
+    totals?: { savings_month_usd?: number; api_cost_month_usd?: number; subscription_total_usd?: number };
+    this_month?: Array<{
+      alias?: string;
+      total_tokens?: { input?: number; output?: number; cache_read?: number; cache_write?: number };
+      total_cost_usd?: number;
+    }>;
+  };
   totals?: {
     ready_accounts?: number;
     tmux_sessions?: number;
